@@ -1,18 +1,27 @@
 class HeatCurveDashboardCard extends HTMLElement {
   setConfig(config) {
     this.config = config || {};
-    this.attachShadow({mode:"open"});
+    if (!this.shadowRoot) this.attachShadow({mode:"open"});
   }
   set hass(hass) { this._hass=hass; this.render(); }
   getCardSize(){ return 12; }
   getGridOptions(){ return {columns:"full",rows:"auto"}; }
   connectedCallback(){ this._tab=this._tab||"overview"; }
-  v(id, fallback="—"){ const s=this._hass?.states?.[id]; return s ? s.state : fallback; }
-  a(id,key,fallback=null){ return this._hass?.states?.[id]?.attributes?.[key] ?? fallback; }
+  entity(id){
+    const key=id.split(".")[1];
+    const explicit=this.config?.[key==="i_applied_the_recommendation"?"applied_button":key];
+    if(typeof explicit==="string" && explicit.trim()) return explicit.trim();
+    const states=this._hass?.states||{};
+    if(states[id]) return id;
+    const matches=Object.keys(states).filter(e=>e.startsWith(id+"_") && /^\d+$/.test(e.slice(id.length+1)));
+    return matches.length===1 ? matches[0] : id;
+  }
+  v(id, fallback="—"){ const s=this._hass?.states?.[this.entity(id)]; return s ? s.state : fallback; }
+  a(id,key,fallback=null){ return this._hass?.states?.[this.entity(id)]?.attributes?.[key] ?? fallback; }
   esc(v){ return String(v??"—").replace(/[&<>"']/g,m=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#039;"}[m])); }
   render(){
     if(!this.shadowRoot||!this._hass)return;
-    const rec=this.v("sensor.recommendation","collecting"), adj=this.a("sensor.recommendation","recommended_adjustment_c",0);
+    const rec=this.v("sensor.recommendation","unavailable"), adj=this.a("sensor.recommendation","recommended_adjustment_c",null);
     const conf=this.v("sensor.confidence","0"), cov=this.v("sensor.data_coverage","0");
     const zones=this.a("sensor.recommendation","zones",{})||{}, rooms=this.a("sensor.recommendation","room_diagnostics",{})||{};
     const hyd=this.a("sensor.recommendation","hydraulic_diagnostics",{})||{}, curve=this.a("sensor.recommendation","curve_shape_advice",{})||{};
@@ -37,7 +46,7 @@ class HeatCurveDashboardCard extends HTMLElement {
  <div class="top"><div class="brand"><ha-icon icon="mdi:home-thermometer-outline"></ha-icon><div><div class="logo">HEAT CURVE</div><div class="sub">inteligentny doradca ogrzewania</div></div></div><div class="weather">${this.esc(outside)} °C<div class="sub">na zewnątrz</div></div></div>
  <div class="layout"><aside class="sidebar">${nav}</aside><main><div class="grid">
   <section class="card tab-overview"><h3>Stan systemu</h3><div style="display:flex;gap:18px;align-items:center"><div>${gauge(cov,"pokrycie")}</div><div style="flex:1"><div class="status"><i class="dot"></i>${this.v("switch.data_collection")==="on"?"Zbieranie danych aktywne":"Zbieranie wstrzymane"}</div><div class="metrics"><div class="metric"><span>Pokrycie</span><b>${this.esc(cov)}%</b></div><div class="metric"><span>Pewność</span><b>${this.esc(conf)}%</b></div><div class="metric"><span>Cel</span><b>${this.esc(target)}°</b></div></div></section>
-  <section class="card"><h3>Rekomendacja</h3><div class="recommend"><div><div class="big">${adj>0?"+":""}${this.esc(adj)} °C</div><div class="curve">${this.esc(status)}</div></div><div class="muted">${this.esc(reason)}</div></div><button class="btn" id="applied" ${!["raise","lower"].includes(rec)?"disabled":""}>✓ Zastosowałem rekomendację</button></section>
+  <section class="card"><h3>Rekomendacja</h3><div class="recommend"><div><div class="big">${adj==null?"—":`${adj>0?"+":""}${this.esc(adj)} °C`}</div><div class="curve">${this.esc(status)}</div></div><div class="muted">${this.esc(reason)}</div></div><button class="btn" id="applied" ${!["raise","lower"].includes(rec)?"disabled":""}>✓ Zastosowałem rekomendację</button></section>
   <section class="card tab-overview" style="grid-column:1/-1"><h3>Temperatury — podgląd</h3><svg class="chart" viewBox="0 0 520 115" preserveAspectRatio="none"><line class="target" x1="0" y1="57" x2="520" y2="57"></line><polyline points="${spark(tempSeries)}"></polyline></svg><div class="sub">Średnie temperatury aktualnie obserwowanych pomieszczeń · linia pomocnicza pokazuje poziom odniesienia.</div></section>\n  <div class="lower">
    <section class="card tab-rooms"><h3>Pomieszczenia</h3>${roomRows}</section>
    <section class="card tab-learning"><h3>Nauka budynku</h3><div class="kv"><span>Czas reakcji</span><b>${response??"uczę się"}${response?" h":""}</b></div><div class="kv"><span>Wniosek krzywej</span><b>${this.esc(curve.recommendation||"wait")}</b></div><div class="bars">${profileBars||'<span class="muted">Za mało danych profilu.</span>'}</div></section>
@@ -48,7 +57,7 @@ class HeatCurveDashboardCard extends HTMLElement {
     const applyTab=()=>this.shadowRoot.querySelectorAll("[class*=tab-]").forEach(el=>{const match=[...el.classList].find(x=>x.startsWith("tab-")); el.classList.toggle("viewhide",this._tab!=="overview" && match!==`tab-${this._tab}`);});
     applyTab();
     this.shadowRoot.querySelectorAll(".nav").forEach(btn=>btn.addEventListener("click",()=>{this._tab=btn.dataset.tab;this.render();}));
-    this.shadowRoot.getElementById("applied")?.addEventListener("click",()=>this._hass.callService("button","press",{entity_id:this.config.applied_button||"button.i_applied_the_recommendation"}));
+    this.shadowRoot.getElementById("applied")?.addEventListener("click",()=>this._hass.callService("button","press",{entity_id:this.entity("button.i_applied_the_recommendation")}));
   }
 }
 customElements.define("heat-curve-dashboard-card",HeatCurveDashboardCard);
