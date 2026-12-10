@@ -50,6 +50,8 @@ class HeatCurveOptimizerConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
             vol.Optional(CONF_HEATING_STATES, default="heating,heat,on"): str,
             vol.Optional(CONF_SAMPLE_INTERVAL, default=DEFAULT_SAMPLE_INTERVAL):
                 vol.All(vol.Coerce(int), vol.Range(min=1, max=60)),
+            vol.Optional('target_stabilization_hours', default=24):
+                vol.All(vol.Coerce(int), vol.Range(min=1, max=168)),
             vol.Optional(CONF_ANALYSIS_HOURS, default=DEFAULT_ANALYSIS_HOURS):
                 vol.All(vol.Coerce(int), vol.Range(min=12, max=168)),
         })
