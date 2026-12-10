@@ -2,7 +2,9 @@
 from __future__ import annotations
 from datetime import datetime, timedelta, timezone
 from homeassistant.core import HomeAssistant
-from homeassistant.helpers.event import async_track_time_interval
+from homeassistant.helpers.event import async_track_time_interval, async_track_state_change_event
+from asyncio import Lock
+from statistics import fmean
 from homeassistant.helpers.storage import Store
 from .algorithm import analyze
 from .const import (
@@ -25,6 +27,11 @@ class HeatCurveOptimizerCoordinator:
         self.applied_change = None
         self._listeners = []
         self._unsub = None
+        self._target_unsub = None
+        self._collect_lock = Lock()
+        self.last_target = None
+        self.target_changed_at = None
+        self.previous_target = None
         self._store = Store(hass, STORAGE_VERSION, f"{DOMAIN}.{entry.entry_id}")
 
     def _paused_result(self):
@@ -45,6 +52,11 @@ class HeatCurveOptimizerCoordinator:
         if isinstance(stored, dict) and stored.get("schema_version") == STORAGE_SCHEMA_VERSION:
             if isinstance(stored.get("samples"), list):
                 self.samples = [s for s in stored["samples"] if isinstance(s, dict)]
+            self.last_target = stored.get("last_target")
+            self.target_changed_at = stored.get("target_changed_at")
+            self.previous_target = stored.get("previous_target")
+            if self.last_target is None:
+                self.last_target = next((s.get("target") for s in reversed(self.samples) if s.get("valid") and s.get("target") is not None), None)
             self.collection_enabled = bool(stored.get("collection_enabled", False))
             self.recommendation_history = [x for x in stored.get("recommendation_history", []) if isinstance(x, dict)][-500:]
             self.applied_change = stored.get("applied_change") if isinstance(stored.get("applied_change"), dict) else None
@@ -63,7 +75,20 @@ class HeatCurveOptimizerCoordinator:
             self.hass, self._scheduled_collect, timedelta(minutes=interval)
         )
 
+        self._target_unsub = async_track_state_change_event(
+            self.hass, [self.entry.data[CONF_TARGET_TEMP]], self._target_changed
+        )
+
+    async def _target_changed(self, event):
+        old = event.data.get('old_state')
+        new = event.data.get('new_state')
+        if self.collection_enabled and (old is None or new is None or old.state != new.state):
+            await self.async_collect(record_sample=False)
+
     async def async_shutdown(self):
+        if self._target_unsub:
+            self._target_unsub()
+            self._target_unsub = None
         if self._unsub:
             self._unsub()
             self._unsub = None
@@ -73,6 +98,9 @@ class HeatCurveOptimizerCoordinator:
         await self._store.async_save({
             "schema_version": STORAGE_SCHEMA_VERSION,
             "samples": self.samples,
+            "last_target": self.last_target,
+            "target_changed_at": self.target_changed_at,
+            "previous_target": self.previous_target,
             "collection_enabled": self.collection_enabled,
             "recommendation_history": self.recommendation_history[-500:],
             "applied_change": self.applied_change,
@@ -111,7 +139,11 @@ class HeatCurveOptimizerCoordinator:
         state = self.hass.states.get(entity_id) if entity_id else None
         return None if state is None else state.state
 
-    async def async_collect(self):
+    async def async_collect(self, record_sample=True):
+        async with self._collect_lock:
+            await self._async_collect(record_sample)
+
+    async def _async_collect(self, record_sample):
         if not self.collection_enabled:
             self.result = self._paused_result()
             await self._save()
@@ -144,9 +176,44 @@ class HeatCurveOptimizerCoordinator:
                     retained.append(previous)
             except (KeyError, TypeError, ValueError):
                 continue
-        self.samples = (retained + [sample])[-max(expected * 2, 48):]
-        self.result = analyze(self.samples, expected)
-        valid_samples = [s for s in self.samples if s.get("valid")]
+        target = sample.get("target")
+        if target is not None:
+            if self.last_target is not None and abs(target - self.last_target) > 0.0001:
+                self.previous_target = self.last_target
+                self.target_changed_at = now.isoformat()
+                # A changed comfort target invalidates evaluation of a previous curve change.
+                self.applied_change = None
+            self.last_target = target
+        self.samples = (retained + ([sample] if record_sample else []))[-max(expected * 2, 48):]
+        # Never mix samples from different comfort targets for actionable advice.
+        changed_at = datetime.fromisoformat(self.target_changed_at) if self.target_changed_at else None
+        eligible = [s for s in self.samples if s.get("valid") and target is not None
+                    and abs(s["target"] - target) <= 0.0001
+                    and (changed_at is None or datetime.fromisoformat(s["timestamp"]) >= changed_at)]
+        self.result = analyze(eligible, expected)
+        valid_samples = eligible
+        stabilization_hours = data.get("target_stabilization_hours", 24)
+        if changed_at is not None and target is not None:
+            remaining = max(0.0, stabilization_hours - (now - changed_at).total_seconds() / 3600)
+            self.result.update(target_current=target, previous_target=self.previous_target,
+                               target_changed_at=self.target_changed_at,
+                               stabilization_remaining_hours=round(remaining, 2))
+            if remaining > 0:
+                # Historical room averages are informational only during settling.
+                historical = [s for s in self.samples if s.get("valid")]
+                zones = {}
+                for key in ("floor", "radiator"):
+                    values = [fmean(s[key]) for s in historical if s.get(key)]
+                    if values:
+                        average = fmean(values)
+                        zones[key] = {"average": round(average, 2), "error": round(target - average, 2)}
+                self.result.update(status="stabilizing", confidence=0.0, target_average=target,
+                                   zones=zones, reason="Target temperature changed. Waiting for thermal stabilization before recommending a curve adjustment.")
+                self.result.pop("adjustment", None)
+                self.result.pop("error", None)
+                valid_samples = []
+        if target is not None:
+            self.result["target_current"] = target
         if valid_samples and self.result.get("target_average") is not None:
             room_info = room_diagnostics(
                 valid_samples,
@@ -174,7 +241,7 @@ class HeatCurveOptimizerCoordinator:
                 )
                 self.result.pop("adjustment", None)
         snapshot = recommendation_snapshot(self.result, now.isoformat())
-        if snapshot:
+        if snapshot and record_sample and not self.issues:
             self.recommendation_history.append(snapshot)
             self.recommendation_history = self.recommendation_history[-500:]
         # Keep learned context visible even if current advice is blocked.
