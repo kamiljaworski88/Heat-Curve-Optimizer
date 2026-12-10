@@ -31,6 +31,7 @@ def _coordinator_class(monkeypatch, stored, states):
     core.HomeAssistant = type("HomeAssistant", (), {})
     event = types.ModuleType("homeassistant.helpers.event")
     event.async_track_time_interval = track
+    event.async_track_state_change_event = lambda hass, entities, callback: (setattr(hass, 'target_callback', callback) or (lambda: None))
     storage = types.ModuleType("homeassistant.helpers.storage")
     storage.Store = FakeStore
     for name, module in [
@@ -94,4 +95,33 @@ def test_disconnect_blocks_recommendation_and_recovery(monkeypatch):
     values["sensor.supla"] = "21.5"
     asyncio.run(coordinator.async_collect())
     assert coordinator.result["status"] == "insufficient_data"
+    asyncio.run(coordinator.async_shutdown())
+
+
+def test_target_change_invalidates_advice_without_erasing_history(monkeypatch):
+    values = _states()
+    klass, hass, entry = _coordinator_class(monkeypatch, None, values)
+    coordinator = klass(hass, entry)
+    asyncio.run(coordinator.async_initialize())
+    asyncio.run(coordinator.async_set_collection_enabled(True))
+    before = len(coordinator.samples)
+    history = [{"outdoor": 3.0, "error": 0.6, "adjustment": 1.0, "confidence": 0.8}]
+    coordinator.recommendation_history = history.copy()
+    values["sensor.target"] = "21.5"
+    event = types.SimpleNamespace(data={
+        "old_state": types.SimpleNamespace(state="22"),
+        "new_state": types.SimpleNamespace(state="21.5"),
+    })
+    asyncio.run(hass.target_callback(event))
+    assert coordinator.result["status"] == "stabilizing"
+    assert coordinator.result["target_average"] == 21.5
+    assert coordinator.result["previous_target"] == 22.0
+    assert coordinator.result["zones"]["floor"]["error"] == 0.1
+    assert "adjustment" not in coordinator.result
+    assert len(coordinator.samples) == before
+    assert coordinator.recommendation_history == history
+    assert coordinator._store.saved["target_changed_at"]
+    asyncio.run(coordinator.async_collect())
+    assert coordinator.result["status"] == "stabilizing"
+    assert coordinator.result["coverage"] < 0.01
     asyncio.run(coordinator.async_shutdown())
