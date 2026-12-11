@@ -16,12 +16,25 @@
           "operation_state": "Stan ogrzewania (opcjonalnie)",
           "heating_states": "Wartości stanu ogrzewania",
           "sample_interval_minutes": "Interwał próbkowania (min)",
-          "analysis_hours": "Okno analizy (godz.)"
+          "analysis_hours": "Okno analizy (godz.)",
+          "history_mode": "Źródło danych",
+          "target_stabilization_hours": "Czas stabilizacji (godz.)"
         }
       }
     },
     "error": {
       "no_heating_zone": "Wybierz przynajmniej jeden czujnik podłogówki lub grzejników."
+    }
+  },
+  "options": {
+    "step": {
+      "init": {
+        "title": "Źródło danych",
+        "description": "Historia nie usuwa profilu. Wybierz ją tylko wtedy, gdy ogrzewanie było aktywne w analizowanym okresie.",
+        "data": {
+          "history_mode": "Źródło danych"
+        }
+      }
     }
   }
 }
