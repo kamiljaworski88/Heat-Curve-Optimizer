@@ -16,12 +16,25 @@
           "operation_state": "Heating state (optional)",
           "heating_states": "Heating state values",
           "sample_interval_minutes": "Sample interval (minutes)",
-          "analysis_hours": "Analysis window (hours)"
+          "analysis_hours": "Analysis window (hours)",
+          "history_mode": "Data source",
+          "target_stabilization_hours": "Stabilization duration (hours)"
         }
       }
     },
     "error": {
       "no_heating_zone": "Select at least one floor or radiator sensor."
+    }
+  },
+  "options": {
+    "step": {
+      "init": {
+        "title": "Data source",
+        "description": "History preserves the profile. Select it only if heating was active during the analysis window.",
+        "data": {
+          "history_mode": "Data source"
+        }
+      }
     }
   }
 }
