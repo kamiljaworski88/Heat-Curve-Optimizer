@@ -31,6 +31,10 @@ class HeatCurveOptimizerConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
             return self.async_create_entry(title=user_input.pop(CONF_NAME, NAME), data=user_input)
         return self.async_show_form(step_id="user", data_schema=self._schema())
 
+    @staticmethod
+    def async_get_options_flow(config_entry):
+        return HistoryOptionsFlow()
+
     def _schema(self):
         return vol.Schema({
             vol.Optional(CONF_NAME, default=NAME): str,
@@ -50,8 +54,26 @@ class HeatCurveOptimizerConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
             vol.Optional(CONF_HEATING_STATES, default="heating,heat,on"): str,
             vol.Optional(CONF_SAMPLE_INTERVAL, default=DEFAULT_SAMPLE_INTERVAL):
                 vol.All(vol.Coerce(int), vol.Range(min=1, max=60)),
+            vol.Optional('history_mode', default='live'): history_selector(),
             vol.Optional('target_stabilization_hours', default=24):
                 vol.All(vol.Coerce(int), vol.Range(min=1, max=168)),
             vol.Optional(CONF_ANALYSIS_HOURS, default=DEFAULT_ANALYSIS_HOURS):
                 vol.All(vol.Coerce(int), vol.Range(min=12, max=168)),
         })
+
+
+def history_selector():
+    return selector.SelectSelector(selector.SelectSelectorConfig(
+        options=[{"value": "live", "label": "Collect new samples / Zbieraj nowe próbki"},
+                 {"value": "history", "label": "Use Recorder history (confirm heating was active) / Użyj historii Recorder (potwierdzam aktywne ogrzewanie)"}],
+        mode=selector.SelectSelectorMode.LIST,
+    ))
+
+class HistoryOptionsFlow(config_entries.OptionsFlow):
+    async def async_step_init(self, user_input=None):
+        if user_input is not None:
+            return self.async_create_entry(title="", data={**self.config_entry.options, **user_input})
+        current = self.config_entry.options.get("history_mode", self.config_entry.data.get("history_mode", "live"))
+        return self.async_show_form(step_id="init", data_schema=vol.Schema({
+            vol.Required("history_mode", default=current): history_selector(),
+        }))
