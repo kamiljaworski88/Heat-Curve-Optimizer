@@ -59,12 +59,19 @@ async def async_import_history(hass, data, now, hours, minutes):
     ids.update(data.get(k) for k in (CONF_OUTDOOR_TEMP, CONF_TARGET_TEMP, CONF_SUPPLY_TEMP, CONF_RETURN_TEMP, CONF_OPERATION_STATE))
     ids.discard(None)
     start = now - timedelta(hours=hours)
-    # A longer target-only lookback distinguishes real changes from startup restores.
+    # Read the analysis window and a longer target-only window for actual transitions.
     instance = get_instance(hass)
     def read():
         states = history.get_significant_states(
             hass, start, now, entity_ids=list(ids), include_start_time_state=True,
             significant_changes_only=False,
         )
-        return reconstruct(states, data, start, now, timedelta(minutes=minutes))
+        target_history = history.get_significant_states(
+            hass, now - timedelta(hours=max(hours, data.get('target_stabilization_hours', 24)) + 24), now,
+            entity_ids=[data[CONF_TARGET_TEMP]], include_start_time_state=True,
+            significant_changes_only=False,
+        )
+        samples, _, _, _ = reconstruct(states, data, start, now, timedelta(minutes=minutes))
+        _, target, previous, changed = reconstruct(target_history, data, now, now, timedelta(minutes=minutes))
+        return samples, target, previous, changed
     return await instance.async_add_executor_job(read)
