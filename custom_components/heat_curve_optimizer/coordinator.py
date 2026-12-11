@@ -4,6 +4,10 @@ from datetime import datetime, timedelta, timezone
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers.event import async_track_time_interval, async_track_state_change_event
 from asyncio import Lock
+import logging
+from .recorder_history import async_import_history
+
+_LOGGER = logging.getLogger(__name__)
 from statistics import fmean
 from homeassistant.helpers.storage import Store
 from .algorithm import analyze
@@ -32,6 +36,9 @@ class HeatCurveOptimizerCoordinator:
         self.last_target = None
         self.target_changed_at = None
         self.previous_target = None
+        self.history_status = 'not_requested'
+        self.imported_samples = 0
+        self._history_attempted = False
         self._store = Store(hass, STORAGE_VERSION, f"{DOMAIN}.{entry.entry_id}")
 
     def _paused_result(self):
@@ -65,7 +72,7 @@ class HeatCurveOptimizerCoordinator:
             self.collection_enabled = False
 
         if self.collection_enabled:
-            await self.async_collect()
+            await self.async_collect(record_sample=False)
         else:
             self.result = self._paused_result()
             await self._save()
@@ -177,7 +184,30 @@ class HeatCurveOptimizerCoordinator:
             except (KeyError, TypeError, ValueError):
                 continue
         target = sample.get("target")
-        if target is not None:
+        mode = getattr(self.entry, 'options', {}).get('history_mode', data.get('history_mode', 'live'))
+        if mode == 'history' and sample.get('valid') and not self._history_attempted:
+            self._history_attempted = True
+            try:
+                imported, recorded_target, previous, changed = await async_import_history(self.hass, data, now, hours, interval)
+                self.imported_samples = len(imported)
+                self.history_status = 'imported' if imported else 'no_history'
+                # Preserve local samples, fill missing time buckets only.
+                bucket = lambda item: int(datetime.fromisoformat(item['timestamp']).timestamp() // (interval * 60))
+                merged = {bucket(item): item for item in imported}
+                merged.update({bucket(item): item for item in retained if item.get('valid')})
+                retained = sorted(merged.values(), key=lambda item: item['timestamp'])
+                if recorded_target is not None and abs(recorded_target - target) <= 0.0001:
+                    self.last_target = target
+                    if changed and (not self.target_changed_at or changed != self.target_changed_at):
+                        self.previous_target = previous
+                        self.target_changed_at = changed
+                        self.applied_change = None
+            except Exception:
+                self.history_status = 'import_failed'
+                _LOGGER.exception('Recorder history import failed; preserving existing samples')
+        if not sample.get('valid'):
+            record_sample = False
+        if target is not None and sample.get("valid"):
             if self.last_target is not None and abs(target - self.last_target) > 0.0001:
                 self.previous_target = self.last_target
                 self.target_changed_at = now.isoformat()
@@ -191,6 +221,8 @@ class HeatCurveOptimizerCoordinator:
                     and abs(s["target"] - target) <= 0.0001
                     and (changed_at is None or datetime.fromisoformat(s["timestamp"]) >= changed_at)]
         self.result = analyze(eligible, expected)
+        self.result.update(history_import_status=self.history_status, imported_samples=self.imported_samples,
+                           stored_samples=len(self.samples), eligible_samples=len(eligible))
         valid_samples = eligible
         stabilization_hours = data.get("target_stabilization_hours", 24)
         if changed_at is not None and target is not None:
