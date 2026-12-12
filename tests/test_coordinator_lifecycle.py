@@ -125,3 +125,36 @@ def test_target_change_invalidates_advice_without_erasing_history(monkeypatch):
     assert coordinator.result["status"] == "stabilizing"
     assert coordinator.result["coverage"] < 0.01
     asyncio.run(coordinator.async_shutdown())
+
+
+def test_dashboard_history_import_can_repeat_without_reset(monkeypatch):
+    klass, hass, entry = _coordinator_class(monkeypatch, None, _states())
+    coordinator = klass(hass, entry)
+    calls = []
+    stamp = datetime.now(timezone.utc) - timedelta(minutes=10)
+    async def import_history(hass, data, now, hours, minutes):
+        calls.append(hours)
+        return ([{"timestamp": stamp.isoformat(), "valid": True,
+                  "outdoor": 3.0, "target": 22.0, "floor": [21.4],
+                  "radiator": [21.5], "source": "recorder"}], 22.0, None, None)
+    monkeypatch.setattr(sys.modules[f"{PACKAGE}.coordinator"],
+                        "async_import_history", import_history)
+    asyncio.run(coordinator.async_initialize())
+    history = [{"outdoor": 3.0, "error": 0.6, "adjustment": 1.0, "confidence": 0.8}]
+    coordinator.recommendation_history = history.copy()
+    asyncio.run(coordinator.async_select_data_source("history", 48))
+    assert coordinator.result["history_import_status"] == "imported"
+    assert coordinator.result["analysis_hours"] == 48
+    assert coordinator.result["stored_samples"] == 1
+    asyncio.run(coordinator.async_select_data_source("history", 48))
+    assert calls == [48, 48]
+    assert len(coordinator.samples) == 1
+    assert coordinator.recommendation_history == history
+    assert coordinator._store.saved["history_mode_override"] == "history"
+    assert coordinator._store.saved["history_hours_override"] == 48
+    asyncio.run(coordinator.async_select_data_source("live"))
+    assert coordinator.result["history_mode"] == "live"
+    assert coordinator.recommendation_history == history
+    assert coordinator.collection_enabled
+    assert calls == [48, 48]
+    asyncio.run(coordinator.async_shutdown())
