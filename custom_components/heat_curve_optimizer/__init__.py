@@ -10,6 +10,10 @@ from homeassistant.components.http import StaticPathConfig
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import Platform
 from homeassistant.core import HomeAssistant
+from homeassistant.helpers import entity_registry as er
+from homeassistant.helpers.service import async_register_admin_service
+from homeassistant.exceptions import HomeAssistantError
+import voluptuous as vol
 
 from .const import DOMAIN
 from .coordinator import HeatCurveOptimizerCoordinator
@@ -74,10 +78,29 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     hass.data[DOMAIN][entry.entry_id] = coordinator
     await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
     entry.async_on_unload(entry.add_update_listener(_async_options_updated))
+    if not hass.services.has_service(DOMAIN, 'select_data_source'):
+        async def select_data_source(call):
+            entity = er.async_get(hass).async_get(call.data['entity_id'])
+            coordinator = hass.data[DOMAIN].get(entity.config_entry_id) if entity and entity.platform == DOMAIN else None
+            if not isinstance(coordinator, HeatCurveOptimizerCoordinator):
+                raise HomeAssistantError('Select a Heat Curve Optimizer entity from a loaded integration.')
+            if call.data['mode'] == 'history' and not call.data.get('confirm_heating'):
+                raise HomeAssistantError('Confirm heating was active during the selected period.')
+            await coordinator.async_select_data_source(call.data['mode'], call.data.get('hours'))
+        async_register_admin_service(hass, DOMAIN, 'select_data_source', select_data_source,
+            schema=vol.Schema({vol.Required('entity_id'): str,
+                               vol.Required('mode'): vol.In(['history', 'live']),
+                               vol.Optional('hours', default=24): vol.In([24, 48, 72, 168]),
+                               vol.Optional('confirm_heating', default=False): bool}))
     return True
 
 
 async def _async_options_updated(hass, entry):
+    coordinator = hass.data.get(DOMAIN, {}).get(entry.entry_id)
+    if coordinator:
+        coordinator.history_mode_override = None
+        coordinator.history_hours_override = None
+        await coordinator._save()
     await hass.config_entries.async_reload(entry.entry_id)
 
 
