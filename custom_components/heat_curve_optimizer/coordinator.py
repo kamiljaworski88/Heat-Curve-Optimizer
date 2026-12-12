@@ -39,6 +39,10 @@ class HeatCurveOptimizerCoordinator:
         self.history_status = 'not_requested'
         self.imported_samples = 0
         self._history_attempted = False
+        self.history_mode_override = None
+        self.history_hours_override = None
+        self.last_history_import = None
+        self.history_error = None
         self._store = Store(hass, STORAGE_VERSION, f"{DOMAIN}.{entry.entry_id}")
 
     def _paused_result(self):
@@ -59,6 +63,9 @@ class HeatCurveOptimizerCoordinator:
         if isinstance(stored, dict) and stored.get("schema_version") == STORAGE_SCHEMA_VERSION:
             if isinstance(stored.get("samples"), list):
                 self.samples = [s for s in stored["samples"] if isinstance(s, dict)]
+            self.history_mode_override = stored.get("history_mode_override")
+            self.history_hours_override = stored.get("history_hours_override")
+            self.last_history_import = stored.get("last_history_import")
             self.last_target = stored.get("last_target")
             self.target_changed_at = stored.get("target_changed_at")
             self.previous_target = stored.get("previous_target")
@@ -105,6 +112,9 @@ class HeatCurveOptimizerCoordinator:
         await self._store.async_save({
             "schema_version": STORAGE_SCHEMA_VERSION,
             "samples": self.samples,
+            "history_mode_override": self.history_mode_override,
+            "history_hours_override": self.history_hours_override,
+            "last_history_import": self.last_history_import,
             "last_target": self.last_target,
             "target_changed_at": self.target_changed_at,
             "previous_target": self.previous_target,
@@ -146,6 +156,22 @@ class HeatCurveOptimizerCoordinator:
         state = self.hass.states.get(entity_id) if entity_id else None
         return None if state is None else state.state
 
+    def _history_mode(self):
+        return self.history_mode_override or getattr(self.entry, "options", {}).get(
+            "history_mode", self.entry.data.get("history_mode", "live"))
+
+    async def async_select_data_source(self, mode, hours=None):
+        """Apply dashboard selection without reloading or clearing learned data."""
+        async with self._collect_lock:
+            self.history_mode_override = mode
+            self.history_hours_override = hours if mode == "history" else None
+            self._history_attempted = mode != "history"
+            self.history_status = "not_requested"
+            self.history_error = None
+            self.collection_enabled = True
+            await self._async_collect(record_sample=False)
+            await self._save()
+
     async def async_collect(self, record_sample=True):
         async with self._collect_lock:
             await self._async_collect(record_sample)
@@ -172,7 +198,7 @@ class HeatCurveOptimizerCoordinator:
         self.issues = sample.pop("errors", [])
         sample["timestamp"] = now.isoformat()
         interval = data.get(CONF_SAMPLE_INTERVAL, DEFAULT_SAMPLE_INTERVAL)
-        hours = data.get(CONF_ANALYSIS_HOURS, DEFAULT_ANALYSIS_HOURS)
+        hours = self.history_hours_override or data.get(CONF_ANALYSIS_HOURS, DEFAULT_ANALYSIS_HOURS)
         expected = max(1, int(hours * 60 / interval))
         cutoff = now - timedelta(hours=hours)
         retained = []
@@ -184,11 +210,13 @@ class HeatCurveOptimizerCoordinator:
             except (KeyError, TypeError, ValueError):
                 continue
         target = sample.get("target")
-        mode = getattr(self.entry, 'options', {}).get('history_mode', data.get('history_mode', 'live'))
+        mode = self._history_mode()
         if mode == 'history' and sample.get('valid') and not self._history_attempted:
             self._history_attempted = True
             try:
                 imported, recorded_target, previous, changed = await async_import_history(self.hass, data, now, hours, interval)
+                self.last_history_import = now.isoformat()
+                self.history_error = None
                 self.imported_samples = len(imported)
                 self.history_status = 'imported' if imported else 'no_history'
                 # Preserve local samples, fill missing time buckets only.
@@ -203,6 +231,7 @@ class HeatCurveOptimizerCoordinator:
                         self.target_changed_at = changed
                         self.applied_change = None
             except Exception:
+                self.history_error = 'Recorder import failed; see Home Assistant logs.'
                 self.history_status = 'import_failed'
                 _LOGGER.exception('Recorder history import failed; preserving existing samples')
         if not sample.get('valid'):
@@ -221,8 +250,12 @@ class HeatCurveOptimizerCoordinator:
                     and abs(s["target"] - target) <= 0.0001
                     and (changed_at is None or datetime.fromisoformat(s["timestamp"]) >= changed_at)]
         self.result = analyze(eligible, expected)
+        if mode == "history" and not self._history_attempted:
+            self.history_status = "waiting_for_sensors"
         self.result.update(history_import_status=self.history_status, imported_samples=self.imported_samples,
-                           stored_samples=len(self.samples), eligible_samples=len(eligible))
+                           stored_samples=len(self.samples), eligible_samples=len(eligible),
+                           history_mode=mode, analysis_hours=hours, last_history_import=self.last_history_import,
+                           history_error=self.history_error)
         valid_samples = eligible
         stabilization_hours = data.get("target_stabilization_hours", 24)
         if changed_at is not None and target is not None:
