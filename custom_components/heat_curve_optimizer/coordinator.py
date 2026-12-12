@@ -8,7 +8,6 @@ import logging
 from .recorder_history import async_import_history
 
 _LOGGER = logging.getLogger(__name__)
-from statistics import fmean
 from homeassistant.helpers.storage import Store
 from .algorithm import analyze
 from .const import (
@@ -244,12 +243,11 @@ class HeatCurveOptimizerCoordinator:
                 self.applied_change = None
             self.last_target = target
         self.samples = (retained + ([sample] if record_sample else []))[-max(expected * 2, 48):]
-        # Never mix samples from different comfort targets for actionable advice.
-        changed_at = datetime.fromisoformat(self.target_changed_at) if self.target_changed_at else None
-        eligible = [s for s in self.samples if s.get("valid") and target is not None
-                    and abs(s["target"] - target) <= 0.0001
-                    and (changed_at is None or datetime.fromisoformat(s["timestamp"]) >= changed_at)]
-        self.result = analyze(eligible, expected)
+        # The target is a comfort reference, not a physical temperature measurement.
+        # Keep original records intact; rebase analysis copies to the current target.
+        eligible = [s for s in self.samples if s.get("valid")]
+        analysis_samples = [{**s, "target": target} for s in eligible] if target is not None else []
+        self.result = analyze(analysis_samples, expected)
         if mode == "history" and not self._history_attempted:
             self.history_status = "waiting_for_sensors"
         self.result.update(history_import_status=self.history_status, imported_samples=self.imported_samples,
@@ -257,28 +255,12 @@ class HeatCurveOptimizerCoordinator:
                            history_mode=mode, analysis_hours=hours, last_history_import=self.last_history_import,
                            history_error=self.history_error)
         valid_samples = eligible
-        stabilization_hours = data.get("target_stabilization_hours", 24)
-        if changed_at is not None and target is not None:
-            remaining = max(0.0, stabilization_hours - (now - changed_at).total_seconds() / 3600)
-            self.result.update(target_current=target, previous_target=self.previous_target,
-                               target_changed_at=self.target_changed_at,
-                               stabilization_remaining_hours=round(remaining, 2))
-            if remaining > 0:
-                # Historical room averages are informational only during settling.
-                historical = [s for s in self.samples if s.get("valid")]
-                zones = {}
-                for key in ("floor", "radiator"):
-                    values = [fmean(s[key]) for s in historical if s.get(key)]
-                    if values:
-                        average = fmean(values)
-                        zones[key] = {"average": round(average, 2), "error": round(target - average, 2)}
-                self.result.update(status="stabilizing", confidence=0.0, target_average=target,
-                                   zones=zones, reason="Target temperature changed. Waiting for thermal stabilization before recommending a curve adjustment.")
-                self.result.pop("adjustment", None)
-                self.result.pop("error", None)
-                valid_samples = []
-        if target is not None:
-            self.result["target_current"] = target
+        # Changing the reference alone does not require the house to settle.
+        # Preserve transition metadata, but never block advice on this basis.
+        self.result.update(target_current=target, previous_target=self.previous_target,
+                           target_changed_at=self.target_changed_at,
+                           stabilization_remaining_hours=0.0,
+                           historical_target_rebased=True)
         if valid_samples and self.result.get("target_average") is not None:
             room_info = room_diagnostics(
                 valid_samples,
